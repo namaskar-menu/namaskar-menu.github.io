@@ -30,6 +30,17 @@ function beep(now){
   o.type="sine";o.frequency.value=freq;g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(amp,t+.007);g.gain.exponentialRampToValueAtTime(.0001,t+decay);o.connect(g);g.connect(audioCtx.destination);o.start(t);o.stop(t+decay+.02);
  }
 }
+// Bill requests use a separate three-tone chime without voice.
+function billChime(now){
+ let last=null;
+ for(const [offset,freq] of [[0,660],[.18,880],[.38,1175]]){
+  const o=trackAudio(audioCtx.createOscillator()),g=audioCtx.createGain(),t=now+offset;
+  o.type="sine";o.frequency.value=freq;
+  g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(.14,t+.012);g.gain.exponentialRampToValueAtTime(.0001,t+.24);
+  o.connect(g);g.connect(audioCtx.destination);o.start(t);o.stop(t+.26);last=o;
+ }
+ return last;
+}
 async function loadVoice(){
  if(voiceBuffer)return;
  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),12000);
@@ -42,21 +53,26 @@ async function loadVoice(){
   voiceBuffer=decoded;
  }finally{clearTimeout(timer);}
 }
-function playAlert(keys,generation){
+function playAlert(alert,generation){
  return new Promise((resolve,reject)=>{
   if(!soundEnabled||generation!==alertGeneration){resolve();return;}
   let last=null,timeout=null;
   const finish=()=>{if(timeout!==null)clearTimeout(timeout);resolve();};
   try{
-   if(!voiceBuffer||audioCtx.state!=="running")throw Error("Audio is paused");
+   if(audioCtx.state!=="running")throw Error("Audio is paused");
    const now=audioCtx.currentTime+.04;
-   beep(now);
-   let at=now+1.42;
-   for(const key of keys){
+   let at;
+   if(alert.kind==="bill"){
+    last=billChime(now);at=now+.65;
+   }else{
+    if(!voiceBuffer)throw Error("Voice sound unavailable");
+    beep(now);at=now+1.42;
+   for(const key of alert.keys){
     const clip=VOICE_CLIPS[key];if(!clip)throw Error("Unknown announcement");
     const [offset,duration]=clip,source=trackAudio(audioCtx.createBufferSource());
     source.buffer=voiceBuffer;source.connect(audioCtx.destination);
     source.start(at,offset,duration);at+=duration+.06;last=source;
+   }
    }
    if(!last){finish();return;}
    last.onended=()=>{activeAudio.delete(last);finish();};
@@ -71,7 +87,7 @@ async function drainAlerts(){
  try{
   while(soundEnabled&&generation===alertGeneration&&alertQueue.length){
    const next=alertQueue.shift();
-   await playAlert(next.keys,generation);
+   await playAlert(next,generation);
   }
  }catch(error){if(generation===alertGeneration){soundStatus("Could not play announcement. Disable and enable bell & voice again.");cancelAnnouncements();}}
  finally{if(generation===alertGeneration)draining=false;}
@@ -82,14 +98,14 @@ function queueRequests(list){
   const table=Number(r.table_number);
   if(!Number.isInteger(table)||table<1||table>100||!["waiter","bill"].includes(r.kind))continue;
   if(alertQueue.some(alert=>alert.id===r.id))continue;
-  alertQueue.push({id:r.id,keys:[String(table),r.kind]});
+  alertQueue.push(r.kind==="bill"?{id:r.id,kind:"bill"}:{id:r.id,kind:"waiter",keys:[String(table),"waiter"]});
  }
  drainAlerts();
 }
-function queueTest(key){if(!soundEnabled)return;alertQueue.push({id:null,keys:[key]});drainAlerts();}
+function queueTest(key){if(!soundEnabled)return;alertQueue.push(key==="bill-tone"?{id:null,kind:"bill"}:{id:null,kind:"waiter",keys:[key]});drainAlerts();}
 function setSoundButton(on){
  $("soundLabel").textContent=on?"Bell & voice enabled":"Enable bell & voice";
- $("sound").setAttribute("aria-pressed",String(on));$("soundTest").disabled=!on;
+ $("sound").setAttribute("aria-pressed",String(on));$("soundTest").disabled=!on;$("billSoundTest").disabled=!on;
 }
 $("sound").onclick=async()=>{
  if(soundEnabled){soundEnabled=false;cancelAnnouncements();setSoundButton(false);soundStatus("Sound off. Enable bell & voice to hear table requests.");return;}
@@ -97,12 +113,15 @@ $("sound").onclick=async()=>{
  try{
   audioCtx=audioCtx||new(window.AudioContext||window.webkitAudioContext)();
   await audioCtx.resume();await loadVoice();
-  soundEnabled=true;setSoundButton(true);soundStatus("Sound enabled. Keep this dashboard open to hear new calls.");
+  soundEnabled=true;setSoundButton(true);soundStatus("Sound enabled. Waiter calls announce the table number; bill requests play a separate chime only.");
   queueTest("test");queueRequests(pendingRequests);
  }catch(error){soundEnabled=false;cancelAnnouncements();setSoundButton(false);soundStatus("Voice audio could not load. Tap Enable bell & voice to retry; check browser audio and website connection.");}
  finally{button.disabled=false;}
 };
+$("soundTest").textContent="Test waiter sound";
 $("soundTest").onclick=()=>queueTest("sample");
+const billSoundTest=btn("Test bill tone",()=>queueTest("bill-tone"));billSoundTest.id="billSoundTest";billSoundTest.disabled=true;$("soundTest").after(billSoundTest);
+soundStatus("Enable alerts: waiter calls announce table numbers; bill requests play a separate tone.");
 async function showDashboard(){
  if(!client.configured){showUnconnected();return;}
  await client.refresh();
@@ -144,7 +163,7 @@ async function pollRequests(){
   if(!list?.length){root.append(el("p","No active requests.","empty"));return;}
   for(const r of list){
    const box=el("article",undefined,"request"+(r.kind==="bill"?" bill-request":""));
-   box.append(el("div",r.kind==="bill"?"Bill requested":"Waiter requested","request-kind"),el("strong","Table "+r.table_number),el("p",new Date(r.created_at).toLocaleTimeString("en-GB",{timeZone:"Asia/Muscat",hour:"2-digit",minute:"2-digit"}),"muted"),btn("Mark completed",()=>checked(async()=>{const success=await client.rpc("namaskar_complete_request",{p_id:r.id},true);if(!success)throw Error("Request already completed or access denied.");await pollRequests();status("Request completed.",true);}),""));
+   box.append(el("div",r.kind==="bill"?"Bill requested":"Waiter requested","request-kind"),el("strong","Table No. "+r.table_number),el("p",new Date(r.created_at).toLocaleTimeString("en-GB",{timeZone:"Asia/Muscat",hour:"2-digit",minute:"2-digit"}),"muted"),btn("Mark completed",()=>checked(async()=>{const success=await client.rpc("namaskar_complete_request",{p_id:r.id},true);if(!success)throw Error("Request already completed or access denied.");await pollRequests();status("Request completed.",true);}),""));
    root.append(box);
   }
  }catch(e){if(branch===activeBranch){$("queueUpdated").textContent="Connection unavailable";status("Waiter requests unavailable: "+e.message);}}finally{polling=false;if(branch!==activeBranch)pollRequests();}
